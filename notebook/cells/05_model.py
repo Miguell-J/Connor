@@ -81,8 +81,9 @@ class GPT(nn.Module):
         self.cfg = cfg
         self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
+        # Entrada e saída com tabelas separadas. Amarradas, e com os blocos começando como identidade,
+        # o modelo nasceria prevendo "repete o token atual" (loss inicial ~15 em vez de ~10.8 com n_embd=768).
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
-        self.lm_head.weight = self.wte.weight                      # embeddings amarrados
 
         head_dim = cfg.n_embd // cfg.n_head
         inv_freq = 1.0 / (10000 ** (torch.arange(0, head_dim, 2).float() / head_dim))
@@ -90,7 +91,8 @@ class GPT(nn.Module):
         self.register_buffer("cos", freqs.cos()[None, None], persistent=False)
         self.register_buffer("sin", freqs.sin()[None, None], persistent=False)
 
-        nn.init.normal_(self.wte.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.wte.weight, mean=0.0, std=1.0)
+        nn.init.zeros_(self.lm_head.weight)                         # loss inicial = ln(vocab), sem viés nenhum
         bound = 3 ** 0.5 * cfg.n_embd ** -0.5
         for block in self.blocks:
             for lin in (block.attn.c_q, block.attn.c_k, block.attn.c_v, block.mlp.c_fc):
@@ -152,6 +154,7 @@ def sample_text(model, prompt, max_new_tokens=200, **kw):
 
 
 _m = GPT(GPTConfig(**MODEL_CFG))
-print(f"Modelo '{PRESET}': {sum(p.numel() for p in _m.parameters()) / 1e6:.1f} M de parâmetros | "
+print(f"Modelo '{PRESET}': {sum(p.numel() for p in _m.parameters()) / 1e6:.1f} M de parâmetros "
+      f"({sum(p.numel() for p in _m.blocks.parameters()) / 1e6:.1f} M nos blocos) | "
       f"{MODEL_CFG['n_layer']} blocos próprios, {_m.effective_depth} camadas efetivas | contexto {BLOCK_SIZE}")
 del _m

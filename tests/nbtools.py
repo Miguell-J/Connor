@@ -57,6 +57,22 @@ def pause_after(ns, n_steps):
     ns["session_limit_reached"] = limit
 
 
+def interrupt_at_batch(ns, n_batches):
+    """Simula 'Interromper execução' no meio de um passo: KeyboardInterrupt ao pedir o lote número n_batches."""
+    base = ns["TokenLoader"]
+
+    class InterruptingLoader(base):
+        calls = 0
+
+        def next_batch(self, rows):
+            InterruptingLoader.calls += 1
+            if InterruptingLoader.calls == n_batches:
+                raise KeyboardInterrupt
+            return super().next_batch(rows)
+
+    ns["TokenLoader"] = InterruptingLoader
+
+
 def make_corpus(n_docs, seed=0):
     """Textos simples e previsíveis, gerados por uma gramática pequena."""
     rng = random.Random(seed)

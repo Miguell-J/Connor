@@ -93,5 +93,5 @@ print(f"GPU: {GPU_NAME} ({VRAM_GB:.0f} GB) | precisão: {str(AMP_DTYPE).replace(
       f" | torch {torch.__version__}")
 print(f"Preset: {PRESET} | execução: {RUN} | orçamento: {TOTAL / 1e9:.2f} B tokens | sessão: {session_hours():.2f} h")
 print(f"Drive: {DRIVE}")
-if not HAS_GPU:
+if not CAN_TRAIN:
     print("Sem GPU neste runtime: vou só preparar os dados (barato) e pular o treino.")

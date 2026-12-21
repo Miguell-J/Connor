@@ -11,7 +11,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("tiktoken")
 pytest.importorskip("pyarrow")
 
-from nbtools import exec_cell, load_code, make_ns, pause_after, pretrain, write_data  # noqa: E402
+from nbtools import exec_cell, interrupt_at_batch, load_code, make_ns, pause_after, pretrain, write_data  # noqa: E402
 
 torch.set_num_threads(1)   # resultados idênticos entre execuções
 
@@ -79,6 +79,28 @@ def test_pause_and_resume_match_uninterrupted_run(trained, tmp_path):
     assert worst < 1e-5, f"pesos divergem depois de pausar e retomar: {worst}"
     history = json.loads((second["RUNS_DIR"] / "debug" / "history.json").read_text())
     assert [v[0] for v in history["val"]] == [20, 40, 60]
+    expected = json.loads((trained[0]["RUNS_DIR"] / "debug" / "history.json").read_text())
+    assert [e[0] for e in history["train"]] == [e[0] for e in expected["train"]]
+    assert [e[2] for e in history["train"]] == pytest.approx([e[2] for e in expected["train"]], abs=1e-4)
+
+
+def test_interrupt_in_the_middle_of_a_step_resumes_exactly(trained, tmp_path):
+    reference = final_weights(trained[0])
+    first = make_ns(tmp_path / "drive")
+    write_data(first)
+    load_code(first)
+    interrupt_at_batch(first, 26)      # 2 lotes por passo: 12 passos completos e o 13º pela metade
+    with pytest.raises(KeyboardInterrupt):
+        pretrain(first)
+    ckpt = torch.load(first["RUNS_DIR"] / "debug" / "ckpt_last.pt", map_location="cpu", weights_only=False)
+    assert ckpt["step"] == 12 and ckpt["loader"] == [0, 0, 12 * 512]
+
+    second = make_ns(tmp_path / "drive")
+    load_code(second)
+    assert pretrain(second)[0] == "done"
+    resumed = final_weights(second)
+    worst = max((resumed[k] - reference[k]).abs().max().item() for k in reference)
+    assert worst < 1e-5, f"pesos divergem depois de interromper no meio de um passo: {worst}"
 
 
 def test_corrupt_last_checkpoint_falls_back_to_previous(tmp_path, capsys):
@@ -98,7 +120,29 @@ def test_corrupt_last_checkpoint_falls_back_to_previous(tmp_path, capsys):
     capsys.readouterr()
     assert pretrain(second)[0] == "done"
     out = capsys.readouterr().out
-    assert "não consegui ler ckpt_last.pt" in out and "Retomando de ckpt_prev.pt" in out
+    assert "não consegui ler ckpt_last.pt" in out and "Checkpoint ckpt_prev.pt: passo 10" in out
+    # o arquivo ruim saiu do caminho: ao fim existem de novo dois checkpoints legíveis
+    for name in ("ckpt_last.pt", "ckpt_prev.pt"):
+        assert torch.load(run_dir / name, map_location="cpu", weights_only=False)["step"] in (10, 60)
+
+
+def test_unreadable_checkpoints_stop_instead_of_restarting(tmp_path):
+    first = make_ns(tmp_path / "drive", CKPT_EVERY_MIN=0)
+    write_data(first)
+    load_code(first)
+    pause_after(first, 5)
+    assert pretrain(first)[0] == "paused"
+    run_dir = first["RUNS_DIR"] / "debug"
+    sizes = {}
+    for name in ("ckpt_last.pt", "ckpt_prev.pt"):
+        (run_dir / name).write_bytes((run_dir / name).read_bytes()[:1000])
+        sizes[name] = (run_dir / name).stat().st_size
+
+    second = make_ns(tmp_path / "drive")
+    load_code(second)
+    with pytest.raises(RuntimeError, match="nenhum pôde ser lido"):
+        pretrain(second)
+    assert {name: (run_dir / name).stat().st_size for name in sizes} == sizes   # nada foi sobrescrito
 
 
 def test_training_loops_over_small_dataset(tmp_path):
@@ -142,17 +186,19 @@ def test_model_contract(tmp_path, loops):
     vocab, T = ns["VOCAB_SIZE"], 64
     idx = torch.randint(0, vocab, (2, T))
 
+    targets = torch.randint(0, vocab, (2, T))
+
     assert model(idx).shape == (2, T, vocab)
     assert model(idx, last_only=True).shape == (2, 1, vocab)
-    assert abs(model(idx, torch.randint(0, vocab, (2, T))).item() - math.log(vocab)) < 0.3
-    assert model.lm_head.weight is model.wte.weight
+    assert model(idx, targets).item() == pytest.approx(math.log(vocab), abs=1e-3)
     assert model.effective_depth == (6 if loops["n_loops"] == 2 else 4)
-    assert sum(p.numel() for p in model.parameters()) == vocab * 64 + 4 * 12 * 64 * 64
+    assert sum(p.numel() for p in model.parameters()) == 2 * vocab * 64 + 4 * 12 * 64 * 64
 
-    # Os blocos começam como identidade; dá pesos às projeções para a atenção ter efeito no teste.
+    # No início os blocos são identidade e a cabeça de saída é zero; dá pesos a eles para o teste ter efeito.
     for block in model.blocks:
         torch.nn.init.normal_(block.attn.c_proj.weight, std=0.2)
         torch.nn.init.normal_(block.mlp.c_proj.weight, std=0.2)
+    torch.nn.init.normal_(model.lm_head.weight, std=0.05)
 
     # Causalidade: mudar o token t não altera as saídas antes de t, e altera as de t em diante.
     t = 40
@@ -169,17 +215,30 @@ def test_model_contract(tmp_path, loops):
     with torch.no_grad():
         assert (model(swapped)[:, -1] - a[:, -1]).abs().max().item() > 1e-4
 
-    # Todos os blocos recebem gradiente, inclusive os repetidos.
-    model(idx, idx).backward()
+    # Todos os parâmetros recebem gradiente, inclusive os dos blocos repetidos.
+    model(idx, targets).backward()
     for name, p in model.named_parameters():
         assert p.grad is not None and p.grad.abs().sum().item() > 0, name
 
-    # Os embeddings continuam amarrados depois de carregar pesos.
+    # Salvar e carregar os pesos reproduz as mesmas saídas.
     other = GPT(GPTConfig(**ns["MODEL_CFG"]))
     other.load_state_dict(model.state_dict())
-    assert other.lm_head.weight is other.wte.weight
     with torch.no_grad():
         assert torch.equal(other(idx), model(idx))
+
+
+@pytest.mark.parametrize("n_embd,n_head", [(384, 6), (768, 12), (1024, 16)])
+def test_initial_loss_is_uniform_at_real_widths(tmp_path, n_embd, n_head):
+    # Regressão: com embeddings amarrados o modelo nascia prevendo "repete o token atual" (loss ~15 em n_embd=768).
+    ns = make_ns(tmp_path / "drive", preset=dict(n_layer=1, n_head=n_head, n_embd=n_embd,
+                                                 loop_start=0, loop_end=0, n_loops=1))
+    exec_cell(ns, "model")
+    torch.manual_seed(0)
+    model = ns["GPT"](ns["GPTConfig"](**ns["MODEL_CFG"]))
+    idx = torch.randint(0, ns["VOCAB_SIZE"], (2, 16))
+    with torch.no_grad():
+        assert model(idx, idx).item() == pytest.approx(math.log(ns["VOCAB_SIZE"]), abs=1e-3)
+        assert model(idx, torch.roll(idx, 1, dims=1)).item() == pytest.approx(math.log(ns["VOCAB_SIZE"]), abs=1e-3)
 
 
 def test_muon_orthogonalizes_and_restores_state(tmp_path):

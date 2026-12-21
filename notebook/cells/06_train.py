@@ -5,6 +5,10 @@ VAL_ROWS = 256              # sequências usadas em cada avaliação
 _UPLOAD_THREADS = []        # cópias de checkpoint para o Drive ainda em andamento
 
 
+class TrainingDiverged(RuntimeError):
+    pass
+
+
 def zeropower_newtonschulz5(G, steps=5):
     # Aproxima a matriz ortogonal mais próxima de G (iteração de Newton-Schulz quíntica).
     a, b, c = 3.4445, -4.7750, 2.0315
@@ -57,20 +61,21 @@ def pick_micro_bs(model, rows_per_step, block_size):
     for bs in (64, 32, 16, 8, 4, 2, 1):
         if bs > rows_per_step or rows_per_step % bs:
             continue
-        ok, x, loss = False, None, None
+        ok, x, y, loss = False, None, None, None
         try:
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
             x = torch.randint(0, model.cfg.vocab_size, (bs, block_size), device=DEVICE)
+            y = torch.randint(0, model.cfg.vocab_size, (bs, block_size), device=DEVICE)
             with autocast():
-                loss = model(x, x)
+                loss = model(x, y)
             loss.backward()
             ok = torch.cuda.max_memory_allocated() < 0.75 * total
         except RuntimeError as e:
             if "out of memory" not in str(e).lower():
                 raise
         model.zero_grad(set_to_none=True)
-        del x, loss
+        del x, y, loss
         gc.collect()
         torch.cuda.empty_cache()
         if ok:
@@ -79,16 +84,29 @@ def pick_micro_bs(model, rows_per_step, block_size):
 
 
 def load_checkpoint(run_dir):
-    # Tenta o checkpoint mais recente; se estiver corrompido (sessão caiu no meio da cópia), usa o anterior.
+    # Tenta o checkpoint mais recente; se estiver ilegível (sessão caiu no meio da cópia), usa o anterior.
+    # Se existem checkpoints e nenhum abre, para em vez de recomeçar do zero por cima deles.
+    run_dir = Path(run_dir)
+    found, bad_last = False, None
     for name in ("ckpt_last.pt", "ckpt_prev.pt"):
-        path = Path(run_dir) / name
-        if path.exists():
-            try:
-                ckpt = torch.load(path, map_location="cpu", weights_only=False)
-                print(f"Retomando de {path.name}: passo {ckpt['step']:,}")
-                return ckpt
-            except Exception as e:
-                print(f"Aviso: não consegui ler {path.name} ({type(e).__name__}: {e}).")
+        path = run_dir / name
+        if not path.exists():
+            continue
+        found = True
+        try:
+            ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        except Exception as e:
+            print(f"Aviso: não consegui ler {name} ({type(e).__name__}: {e}).")
+            if name == "ckpt_last.pt":
+                bad_last = path
+            continue
+        if bad_last is not None:    # tira o arquivo ruim do caminho para ele não virar a "reserva" no próximo salvamento
+            os.replace(bad_last, run_dir / "ckpt_corrompido.pt")
+        print(f"Checkpoint {name}: passo {ckpt['step']:,}")
+        return ckpt
+    if found:
+        raise RuntimeError(f"Há checkpoints em {run_dir}, mas nenhum pôde ser lido. Pode ser uma falha temporária do "
+                           f"Drive: tente de novo. Para recomeçar do zero, apague a pasta ou use outro RUN_NAME.")
     return None
 
 
@@ -145,13 +163,14 @@ def evaluate(model, val_tokens, micro_bs, block_size):
 def train_run(run_name, model_cfg, data_dir, local_dir, total_tokens, tokens_per_step,
               lr_scale=1.0, warmup_steps=None, init_weights=None):
     # Treina (ou retoma) a execução run_name. Devolve (status, modelo); status é "done" ou "paused".
-    warmup_steps = WARMUP_STEPS if warmup_steps is None else warmup_steps
     run_dir = RUNS_DIR / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     T = model_cfg["block_size"]
     assert tokens_per_step % T == 0
     rows_per_step = tokens_per_step // T
     total_steps = int(total_tokens // tokens_per_step)
+    warmup_steps = WARMUP_STEPS if warmup_steps is None else warmup_steps
+    warmup_steps = min(warmup_steps, max(1, total_steps // 10))
 
     manifest = load_manifest(data_dir)
     names = train_shards(manifest)
@@ -164,6 +183,9 @@ def train_run(run_name, model_cfg, data_dir, local_dir, total_tokens, tokens_per
         if ckpt["model_cfg"] != model_cfg or ckpt["tokens_per_step"] != tokens_per_step:
             raise RuntimeError(f"O checkpoint em {run_dir} é de outra configuração. "
                                f"Use outro RUN_NAME ou apague a pasta para recomeçar.")
+        if ckpt["total_tokens"] != total_tokens:
+            print(f"Aviso: o orçamento mudou de {ckpt['total_tokens'] / 1e9:.2f} B para {total_tokens / 1e9:.2f} B "
+                  f"tokens. A curva da taxa de aprendizado passa a seguir o novo total.")
         model.load_state_dict(ckpt["model"])
     elif init_weights is not None:
         weights = torch.load(init_weights, map_location="cpu", weights_only=False)
@@ -174,6 +196,7 @@ def train_run(run_name, model_cfg, data_dir, local_dir, total_tokens, tokens_per
     step = ckpt["step"] if ckpt else 0
     history = ckpt["history"] if ckpt else {"train": [], "val": []}
     train_seconds = ckpt["train_seconds"] if ckpt else 0.0
+    ema = ckpt.get("ema") if ckpt else None
     val_tokens = read_shard(fetch_local(data_dir, local_dir, manifest["val"]["name"]))
 
     if step >= total_steps:
@@ -186,31 +209,49 @@ def train_run(run_name, model_cfg, data_dir, local_dir, total_tokens, tokens_per
     assert rows_per_step % micro_bs == 0, f"MICRO_BS precisa dividir {rows_per_step}"
     accum = rows_per_step // micro_bs
 
-    # Muon nas matrizes dos blocos, AdamW no embedding (amarrado à cabeça de saída).
+    # Muon nas matrizes dos blocos; AdamW na tabela de entrada e na cabeça de saída, cada uma com sua taxa.
     muon_params = [p for n, p in model.named_parameters() if n.startswith("blocks.")]
-    adam_params = [p for n, p in model.named_parameters() if not n.startswith("blocks.")]
-    assert all(p.ndim == 2 for p in muon_params)
-    adam_lr = EMB_LR * (model_cfg["n_embd"] / 768) ** -0.5 * lr_scale
-    muon_lr = MUON_LR * lr_scale
-    opt_adam = torch.optim.AdamW(adam_params, lr=adam_lr, betas=(0.9, 0.95), weight_decay=0.0)
-    opt_muon = Muon(muon_params, lr=muon_lr, momentum=0.95)
+    assert all(p.ndim == 2 for p in muon_params) and len(muon_params) + 2 == len(list(model.parameters()))
+    width_scale = (model_cfg["n_embd"] / 768) ** -0.5
+    base_lrs = [EMB_LR * width_scale * lr_scale, HEAD_LR * width_scale * lr_scale, MUON_LR * lr_scale]
+    opt_adam = torch.optim.AdamW([dict(params=[model.wte.weight], lr=base_lrs[0]),
+                                  dict(params=[model.lm_head.weight], lr=base_lrs[1])],
+                                 betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0)
+    opt_muon = Muon(muon_params, lr=base_lrs[2], momentum=0.95)
+    opts = [opt_adam, opt_muon]
     scaler = torch.amp.GradScaler("cuda") if (HAS_GPU and AMP_DTYPE == torch.float16) else None
     if ckpt is not None:
         opt_adam.load_state_dict(ckpt["opt_adam"])
         opt_muon.load_state_dict(ckpt["opt_muon"])
         if scaler is not None and ckpt.get("scaler"):
             scaler.load_state_dict(ckpt["scaler"])
-    opts = [(opt_adam, adam_lr), (opt_muon, muon_lr)]
+    for group, base_lr in zip(opt_adam.param_groups + opt_muon.param_groups, base_lrs):
+        group["base_lr"] = base_lr
     loader = TokenLoader(data_dir, local_dir, names, T, SEED, state=ckpt["loader"] if ckpt else None)
+    data_state = loader.state()     # posição nos dados ao fim do último passo completo
     del ckpt
     gc.collect()
 
     cmodel = torch.compile(model) if (USE_COMPILE and HAS_GPU) else model
 
+    def forward_loss(x, y):
+        # Se o modelo compilado falhar (menos por falta de memória), segue com o modelo normal.
+        nonlocal cmodel
+        if cmodel is model:
+            return model(x, y)
+        try:
+            return cmodel(x, y)
+        except Exception as e:
+            if "out of memory" in str(e).lower():
+                raise
+            print(f"Aviso: torch.compile falhou ({type(e).__name__}). Continuando sem compilação.")
+            cmodel = model
+            return model(x, y)
+
     def make_state():
         return dict(model=model.state_dict(), opt_adam=opt_adam.state_dict(), opt_muon=opt_muon.state_dict(),
-                    scaler=scaler.state_dict() if scaler is not None else None, step=step, loader=loader.state(),
-                    history=history, train_seconds=train_seconds, model_cfg=model_cfg,
+                    scaler=scaler.state_dict() if scaler is not None else None, step=step, loader=data_state,
+                    history=history, train_seconds=train_seconds, ema=ema, model_cfg=model_cfg,
                     tokens_per_step=tokens_per_step, total_tokens=total_tokens)
 
     def run_eval():
@@ -223,45 +264,46 @@ def train_run(run_name, model_cfg, data_dir, local_dir, total_tokens, tokens_per
     print(f"Execução '{run_name}': passo {step:,} de {total_steps:,} | {tokens_per_step:,} tokens por passo "
           f"= {accum} x {micro_bs} sequências de {T} | GPU {GPU_NAME}")
     status = "done"
-    ema = None
     last_ckpt = t_prev = t_log = time.time()
     steps_log, warm, bad_steps = 0, False, 0
     try:
         while step < total_steps:
             mult = lr_multiplier(step, total_steps, warmup_steps)
-            for opt, base_lr in opts:
+            for opt in opts:
                 for group in opt.param_groups:
-                    group["lr"] = base_lr * mult
+                    group["lr"] = group["base_lr"] * mult
 
             loss_sum = 0.0
             for _ in range(accum):
                 x, y = loader.next_batch(micro_bs)
                 with autocast():
-                    loss = cmodel(x, y) / accum
+                    loss = forward_loss(x, y) / accum
                 (scaler.scale(loss) if scaler is not None else loss).backward()
                 loss_sum = loss_sum + loss.detach().float()
             loss_value = loss_sum.item()
             if not math.isfinite(loss_value):
                 # Um lote ruim (raro em fp16) é ignorado. Se repetir, o treino divergiu: para sem salvar.
                 bad_steps += 1
-                for opt, _ in opts:
+                for opt in opts:
                     opt.zero_grad(set_to_none=True)
+                data_state = loader.state()
                 if bad_steps > 5:
-                    raise RuntimeError(f"loss não finita no passo {step}. O último checkpoint no Drive continua válido.")
+                    raise TrainingDiverged(f"loss não finita no passo {step}. O último checkpoint no Drive continua válido.")
                 print(f"Aviso: loss não finita no passo {step}, lote ignorado ({bad_steps}/5).")
                 continue
             bad_steps = 0
-            for opt, _ in opts:
+            for opt in opts:
                 if scaler is not None:
                     scaler.step(opt)
                 else:
                     opt.step()
             if scaler is not None:
                 scaler.update()
-            for opt, _ in opts:
+            for opt in opts:
                 opt.zero_grad(set_to_none=True)
 
             step += 1
+            data_state = loader.state()
             now = time.time()
             train_seconds += now - t_prev
             t_prev = now
@@ -294,10 +336,16 @@ def train_run(run_name, model_cfg, data_dir, local_dir, total_tokens, tokens_per
                 print(f"Pausando: {reason}.")
                 status = "paused"
                 break
-    except KeyboardInterrupt:
-        print("Interrompido. Salvando checkpoint antes de sair...")
-        save_checkpoint(run_dir, make_state(), wait=True)
-        print(f"Checkpoint salvo no passo {step:,}.")
+    except TrainingDiverged:
+        raise
+    except (KeyboardInterrupt, Exception) as e:
+        # Interrupção manual ou erro inesperado: salva o último passo completo antes de propagar.
+        print(f"Treino interrompido ({type(e).__name__}). Salvando checkpoint do passo {step:,}...")
+        try:
+            save_checkpoint(run_dir, make_state(), wait=True)
+            print("Checkpoint salvo.")
+        except Exception as save_error:
+            print(f"Não consegui salvar o checkpoint ({type(save_error).__name__}: {save_error}).")
         raise
 
     if status == "done":

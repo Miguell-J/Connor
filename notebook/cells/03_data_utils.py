@@ -180,7 +180,7 @@ class TokenLoader:
         self.T, self.seed = block_size, seed
         self.epoch, self.i, self.pos = state if state else (0, 0, 0)
         self.i = min(self.i, len(self.names) - 1)
-        self.tokens, self.loaded = None, None
+        self.tokens, self.loaded, self.current = None, None, None
 
     def state(self):
         return [int(self.epoch), int(self.i), int(self.pos)]
@@ -192,10 +192,19 @@ class TokenLoader:
 
     def _load(self):
         order = self._order(self.epoch)
-        self.tokens = read_shard(fetch_local(self.data_dir, self.local_dir, self.names[order[self.i]]))
+        name = self.names[order[self.i]]
+        nxt = self.names[order[self.i + 1]] if self.i + 1 < len(self.names) else None
+        self.tokens = read_shard(fetch_local(self.data_dir, self.local_dir, name))
         self.loaded = (self.epoch, self.i)
-        if self.i + 1 < len(self.names):   # já vai copiando o próximo shard do Drive em segundo plano
-            nxt = self.names[order[self.i + 1]]
+        # Apaga a cópia local do shard que já passou (o Drive continua com ele), para o disco não encher.
+        if self.current not in (None, name, nxt) and Path(self.local_dir) != Path(self.data_dir):
+            with _COPY_LOCK:
+                try:
+                    (Path(self.local_dir) / self.current).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self.current = name
+        if nxt is not None:                # já vai copiando o próximo shard do Drive em segundo plano
             threading.Thread(target=fetch_local, args=(self.data_dir, self.local_dir, nxt), daemon=True).start()
 
     def next_batch(self, rows):

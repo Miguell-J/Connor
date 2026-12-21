@@ -37,24 +37,26 @@ VOCAB_SIZE = 50257         # BPE do GPT-2 (tiktoken)
 
 # Taxas de aprendizado (valores usados em treinos com Muon do tipo nanoGPT speedrun / nanochat)
 MUON_LR = 0.02             # matrizes dos blocos
-EMB_LR = 3e-3              # embedding/cabeça (AdamW), escalado por (n_embd/768)^-0.5
+EMB_LR = 0.2               # tabela de embeddings de entrada (AdamW), escalada por (n_embd/768)^-0.5
+HEAD_LR = 0.004            # cabeça de saída (AdamW), escalada por (n_embd/768)^-0.5
 WARMUP_STEPS = 200
 DECAY_START = 0.5          # fração do treino em que a taxa começa a cair
 FINAL_LR_FRAC = 0.05       # taxa final como fração da inicial
 
 # n_layer = blocos com pesos próprios. Os blocos [loop_start, loop_end) são repetidos n_loops vezes
 # (profundidade recorrente). n_loops=1 é um transformer comum.
+# Parâmetros = blocos + duas tabelas de vocabulário (entrada e saída), que não custam computação extra.
 PRESETS = {
-    # ~33M de parâmetros, 8 camadas efetivas
+    # 14M nos blocos (53M no total), 8 camadas efetivas
     "tiny":      dict(n_layer=8,  n_head=6,  n_embd=384,  loop_start=0, loop_end=0, n_loops=1,
                       tokens_per_step=131072, total_tokens=5e8),
-    # ~26M de parâmetros, mesma computação do "tiny": 1 + (2 blocos x 3 voltas) + 1 = 8 camadas efetivas
+    # 7M nos blocos (46M no total), mesma computação do "tiny": 1 + (2 blocos x 3 voltas) + 1 = 8 camadas efetivas
     "tiny-loop": dict(n_layer=4,  n_head=6,  n_embd=384,  loop_start=1, loop_end=3, n_loops=3,
                       tokens_per_step=131072, total_tokens=5e8),
-    # ~124M de parâmetros (classe GPT-2 small)
+    # 85M nos blocos (162M no total), mesma computação por token do GPT-2 small
     "base":      dict(n_layer=12, n_head=12, n_embd=768,  loop_start=0, loop_end=0, n_loops=1,
                       tokens_per_step=262144, total_tokens=8e9),
-    # ~353M de parâmetros (classe GPT-2 medium)
+    # 302M nos blocos (405M no total), mesma computação por token do GPT-2 medium
     "medium":    dict(n_layer=24, n_head=16, n_embd=1024, loop_start=0, loop_end=0, n_loops=1,
                       tokens_per_step=524288, total_tokens=2e10),
 }
