@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# pesos, checkpoints e dados tokenizados nunca entram no repositório
+*.pt
+*.bin
+*.parquet
