@@ -1,0 +1,9 @@
+# Dependências para rodar os testes localmente e no CI.
+# O PyTorch é instalado à parte, na versão só CPU:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+numpy
+tiktoken
+pyarrow
+huggingface_hub
+matplotlib
+pytest
